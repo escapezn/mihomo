@@ -261,18 +261,24 @@ func BuildWebsocketHandshakeState(c *UConn) error {
 	if err := c.BuildHandshakeState(); err != nil {
 		return err
 	}
-	// Iterate over extensions and check for utls.ALPNExtension
+	// Iterate over extensions and check for utls.ALPNExtension.
+	// Omit ALPS extensions since Chromium 122+ does not send ALPS when only http/1.1 is advertised.
 	hasALPNExtension := false
+	extensions := c.Extensions[:0]
 	for _, extension := range c.Extensions {
-		if alpn, ok := extension.(*utls.ALPNExtension); ok {
+		switch ext := extension.(type) {
+		case *utls.ALPNExtension:
 			hasALPNExtension = true
-			alpn.AlpnProtocols = []string{"http/1.1"}
-			break
+			ext.AlpnProtocols = []string{"http/1.1"}
+		case *utls.ApplicationSettingsExtension, *utls.ApplicationSettingsExtensionNew:
+			continue
 		}
+		extensions = append(extensions, extension)
 	}
 	if !hasALPNExtension { // Append extension if doesn't exists
-		c.Extensions = append(c.Extensions, &utls.ALPNExtension{AlpnProtocols: []string{"http/1.1"}})
+		extensions = append(extensions, &utls.ALPNExtension{AlpnProtocols: []string{"http/1.1"}})
 	}
+	c.Extensions = extensions
 	// Rebuild the client hello
 	if err := c.BuildHandshakeState(); err != nil {
 		return err
