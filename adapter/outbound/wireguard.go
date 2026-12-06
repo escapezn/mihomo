@@ -40,6 +40,9 @@ const (
 	ipStackAuto   = "auto"
 	ipStackGVisor = "gvisor"
 	ipStackMips   = "mips"
+
+	wgHandshakeRefreshCooldown = 10 * time.Second
+	wgRefreshTimeout           = 10 * time.Second
 )
 
 var (
@@ -73,9 +76,11 @@ type WireGuard struct {
 	connectAddr   M.Socksaddr
 	localPrefixes []netip.Prefix
 
-	serverAddrMap   map[M.Socksaddr]netip.AddrPort
-	serverAddrTime  atomic.TypedValue[time.Time]
-	serverAddrMutex sync.Mutex
+	serverAddrMap      map[M.Socksaddr]netip.AddrPort
+	serverAddrTime     atomic.TypedValue[time.Time]
+	lastRefreshAttempt atomic.TypedValue[time.Time]
+	serverAddrMutex    sync.Mutex
+	hasDomainEndpoint  bool
 }
 
 type WireGuardOption struct {
@@ -383,6 +388,19 @@ func NewWireGuard(option WireGuardOption) (*WireGuard, error) {
 			return nil, E.New("invalid reserved value, required 3 bytes, got ", len(option.Reserved))
 		}
 		copy(reserved[:], option.Reserved)
+	} else if len(option.Peers) == 1 && len(option.Peers[0].Reserved) == 3 {
+		// Pass single-peer reserved to ClientBind fallback to avoid mutating reservedForEndpoint at runtime.
+		copy(reserved[:], option.Peers[0].Reserved)
+	}
+	if len(option.Peers) > 0 {
+		for _, peer := range option.Peers {
+			if !peer.Addr().Addr.IsValid() {
+				outbound.hasDomainEndpoint = true
+				break
+			}
+		}
+	} else if !option.Addr().Addr.IsValid() {
+		outbound.hasDomainEndpoint = true
 	}
 	var isConnect bool
 	if len(option.Peers) < 2 {
@@ -519,12 +537,7 @@ func (w *WireGuard) resolve(ctx context.Context, address M.Socksaddr) (netip.Add
 }
 
 func (w *WireGuard) init(ctx context.Context) error {
-	err := w.init0(ctx)
-	if err != nil {
-		return err
-	}
-	w.updateServerAddr(ctx)
-	return nil
+	return w.init0(ctx)
 }
 
 func (w *WireGuard) init0(ctx context.Context) (err error) {
@@ -543,12 +556,13 @@ func (w *WireGuard) init0(ctx context.Context) (err error) {
 
 	w.bind.ResetReservedForEndpoint()
 	w.serverAddrMap = make(map[M.Socksaddr]netip.AddrPort)
-	ipcConf, err := w.genIpcConf(ctx, false)
+	res, err := w.genIpcConf(ctx, false)
 	if err != nil {
 		// !!! do not set initErr here !!!
 		// let us can retry domain resolve in next time
 		return err
 	}
+	ipcConf := res.ipcConf
 	if err = ctx.Err(); err != nil {
 		return err
 	}
@@ -571,6 +585,11 @@ func (w *WireGuard) init0(ctx context.Context) (err error) {
 	logger := &device.Logger{
 		Verbosef: func(format string, args ...interface{}) {
 			log.SingLogger.Debug(fmt.Sprintf("[WG](%s) %s", w.option.Name, fmt.Sprintf(format, args...)))
+			if w.hasDomainEndpoint && strings.Contains(format, "Handshake did not complete") {
+				if w.initOk.Load() && w.runCtx.Err() == nil && time.Since(w.lastRefreshAttempt.Load()) >= wgHandshakeRefreshCooldown {
+					go w.refreshServerAddr(wgHandshakeRefreshCooldown)
+				}
+			}
 		},
 		Errorf: func(format string, args ...interface{}) {
 			log.SingLogger.Error(fmt.Sprintf("[WG](%s) %s", w.option.Name, fmt.Sprintf(format, args...)))
@@ -600,7 +619,9 @@ func (w *WireGuard) init0(ctx context.Context) (err error) {
 		w.initErr = E.Cause(err, "setup wireguard")
 		return w.initErr
 	}
-	w.serverAddrTime.Store(time.Now())
+	now := time.Now()
+	w.serverAddrTime.Store(now)
+	w.lastRefreshAttempt.Store(now)
 
 	err = tunDevice.Start()
 	if err != nil {
@@ -609,13 +630,30 @@ func (w *WireGuard) init0(ctx context.Context) (err error) {
 	}
 
 	w.deviceMutex.Lock()
-	defer w.deviceMutex.Unlock()
 	err = w.runCtx.Err()
 	if err != nil {
+		w.deviceMutex.Unlock()
 		return err
 	}
 	w.device, w.tunDevice = wgDevice, tunDevice
 	w.initOk.Store(true)
+	w.deviceMutex.Unlock()
+
+	if w.option.RefreshServerIPInterval > 0 && w.hasDomainEndpoint && w.runCtx.Err() == nil {
+		interval := time.Second * time.Duration(w.option.RefreshServerIPInterval)
+		go func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-w.runCtx.Done():
+					return
+				case <-ticker.C:
+					w.refreshServerAddr(interval)
+				}
+			}
+		}()
+	}
 	return nil
 }
 
@@ -704,26 +742,70 @@ func unwrapWireGuard(adapter C.ProxyAdapter) *WireGuard {
 	return nil
 }
 
-func (w *WireGuard) updateServerAddr(ctx context.Context) {
-	if w.option.RefreshServerIPInterval != 0 && time.Since(w.serverAddrTime.Load()) > time.Second*time.Duration(w.option.RefreshServerIPInterval) {
-		if w.serverAddrMutex.TryLock() {
-			defer w.serverAddrMutex.Unlock()
-			ipcConf, err := w.genIpcConf(ctx, true)
-			if err != nil {
-				log.Warnln("[WG](%s)UpdateServerAddr failed to generate wireguard ipc conf: %s", w.option.Name, err)
-				return
-			}
-			err = w.device.IpcSet(ipcConf)
-			if err != nil {
-				log.Warnln("[WG](%s)UpdateServerAddr failed to update wireguard ipc conf: %s", w.option.Name, err)
-				return
-			}
-			w.serverAddrTime.Store(time.Now())
-		}
-	}
+type wgIpcConfResult struct {
+	ipcConf        string
+	pendingAddrs   map[M.Socksaddr]netip.AddrPort
+	newConnectAddr netip.AddrPort
 }
 
-func (w *WireGuard) genIpcConf(ctx context.Context, updateOnly bool) (string, error) {
+func (w *WireGuard) refreshServerAddr(minInterval time.Duration) {
+	if !w.hasDomainEndpoint || !w.initOk.Load() || w.runCtx.Err() != nil {
+		return
+	}
+	if time.Since(w.lastRefreshAttempt.Load()) < minInterval {
+		return
+	}
+	if !w.serverAddrMutex.TryLock() {
+		return
+	}
+	defer w.serverAddrMutex.Unlock()
+
+	if time.Since(w.lastRefreshAttempt.Load()) < minInterval || w.runCtx.Err() != nil {
+		return
+	}
+	w.lastRefreshAttempt.Store(time.Now())
+
+	resolveCtx, cancel := context.WithTimeout(w.runCtx, wgRefreshTimeout)
+	defer cancel()
+
+	res, err := w.genIpcConf(resolveCtx, true)
+	if err != nil {
+		if w.runCtx.Err() == nil {
+			log.Warnln("[WG](%s)UpdateServerAddr failed to generate wireguard ipc conf: %s", w.option.Name, err)
+		}
+		return
+	}
+	if res.ipcConf == "" {
+		w.serverAddrTime.Store(time.Now())
+		return
+	}
+
+	w.deviceMutex.Lock()
+	wgDevice := w.device
+	w.deviceMutex.Unlock()
+	if wgDevice == nil || w.runCtx.Err() != nil {
+		return
+	}
+
+	if err = wgDevice.IpcSet(res.ipcConf); err != nil {
+		if w.runCtx.Err() == nil {
+			log.Warnln("[WG](%s)UpdateServerAddr failed to update wireguard ipc conf: %s", w.option.Name, err)
+		}
+		return
+	}
+
+	for addr, dest := range res.pendingAddrs {
+		w.serverAddrMap[addr] = dest
+		log.Debugln("[WG](%s) updated peer endpoint %s -> %s", w.option.Name, addr, dest)
+	}
+	if res.newConnectAddr.IsValid() {
+		w.bind.SetConnectAddr(res.newConnectAddr)
+	}
+	w.serverAddrTime.Store(time.Now())
+}
+
+func (w *WireGuard) genIpcConf(ctx context.Context, updateOnly bool) (wgIpcConfResult, error) {
+	var result wgIpcConfResult
 	ipcConf := ""
 	if !updateOnly {
 		ipcConf += "private_key=" + w.option.PrivateKey + "\n"
@@ -822,29 +904,40 @@ func (w *WireGuard) genIpcConf(ctx context.Context, updateOnly bool) (string, er
 			peerAddr := peer.Addr()
 			destination, err := w.resolve(ctx, peerAddr)
 			if err != nil {
-				return "", E.Cause(err, "resolve endpoint domain for peer ", i)
+				return wgIpcConfResult{}, E.Cause(err, "resolve endpoint domain for peer ", i)
 			}
 			if w.serverAddrMap[peerAddr] != destination {
-				w.serverAddrMap[peerAddr] = destination
+				if updateOnly {
+					if result.pendingAddrs == nil {
+						result.pendingAddrs = make(map[M.Socksaddr]netip.AddrPort)
+					}
+					result.pendingAddrs[peerAddr] = destination
+					if len(w.option.Peers) == 1 {
+						result.newConnectAddr = destination
+					}
+				} else {
+					w.serverAddrMap[peerAddr] = destination
+					if len(w.option.Peers) == 1 { // must call SetConnectAddr if isConnect == true
+						w.bind.SetConnectAddr(destination)
+					}
+				}
 			} else if updateOnly {
 				continue
 			}
 
-			if len(w.option.Peers) == 1 { // must call SetConnectAddr if isConnect == true
-				w.bind.SetConnectAddr(destination)
-			}
 			ipcConf += "public_key=" + peer.PublicKey + "\n"
 			if updateOnly {
 				ipcConf += "update_only=true\n"
 			}
 			ipcConf += "endpoint=" + destination.String() + "\n"
+			if updateOnly {
+				// Do not call SetReservedForEndpoint at runtime because sing-wireguard's reservedForEndpoint map is unlocked.
+				continue
+			}
 			if len(peer.Reserved) > 0 {
 				var reserved [3]uint8
 				copy(reserved[:], peer.Reserved)
 				w.bind.SetReservedForEndpoint(destination, reserved)
-			}
-			if updateOnly {
-				continue
 			}
 			if peer.PreSharedKey != "" {
 				ipcConf += "preshared_key=" + peer.PreSharedKey + "\n"
@@ -859,21 +952,27 @@ func (w *WireGuard) genIpcConf(ctx context.Context, updateOnly bool) (string, er
 	} else {
 		destination, err := w.resolve(ctx, w.connectAddr)
 		if err != nil {
-			return "", E.Cause(err, "resolve endpoint domain")
+			return wgIpcConfResult{}, E.Cause(err, "resolve endpoint domain")
 		}
 		if w.serverAddrMap[w.connectAddr] != destination {
-			w.serverAddrMap[w.connectAddr] = destination
+			if updateOnly {
+				result.pendingAddrs = map[M.Socksaddr]netip.AddrPort{w.connectAddr: destination}
+				result.newConnectAddr = destination
+			} else {
+				w.serverAddrMap[w.connectAddr] = destination
+				w.bind.SetConnectAddr(destination) // must call SetConnectAddr if isConnect == true
+			}
 		} else if updateOnly {
-			return "", nil
+			return wgIpcConfResult{}, nil
 		}
-		w.bind.SetConnectAddr(destination) // must call SetConnectAddr if isConnect == true
 		ipcConf += "public_key=" + w.option.PublicKey + "\n"
 		if updateOnly {
 			ipcConf += "update_only=true\n"
 		}
 		ipcConf += "endpoint=" + destination.String() + "\n"
 		if updateOnly {
-			return ipcConf, nil
+			result.ipcConf = ipcConf
+			return result, nil
 		}
 		if w.option.PreSharedKey != "" {
 			ipcConf += "preshared_key=" + w.option.PreSharedKey + "\n"
@@ -897,7 +996,8 @@ func (w *WireGuard) genIpcConf(ctx context.Context, updateOnly bool) (string, er
 			ipcConf += fmt.Sprintf("persistent_keepalive_interval=%d\n", w.option.PersistentKeepalive)
 		}
 	}
-	return ipcConf, nil
+	result.ipcConf = ipcConf
+	return result, nil
 }
 
 // Close implements C.ProxyAdapter
